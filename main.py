@@ -1,8 +1,10 @@
 import os
+import subprocess
+import sys
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-from fund_alert import collect, parse_direct, parse_estimated, signed_pct, now_cn
+from fund_alert import build_message, collect, parse_direct, parse_estimated, signed_pct, now_cn
 
 # =====================================================================
 # 🌟 第一部分：用户自定义区（想改什么，直接在这里改） 🌟
@@ -37,7 +39,8 @@ PUSH_URL = f"https://cloud.zectrix.com/open/v1/devices/{MAC_ADDRESS}/display/ima
 # ⚙️ 第三部分：底层运行逻辑（如果没有报错，不需要修改以下代码） ⚙️
 # =====================================================================
 
-FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "font.ttf")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+FONT_PATH = os.path.join(SCRIPT_DIR, "font.ttf")
 try:
     font_title = ImageFont.truetype(FONT_PATH, 24)
     font_item = ImageFont.truetype(FONT_PATH, 18)
@@ -66,6 +69,24 @@ def push_image(img, page_id):
         print(f"✅ Page {page_id} 推送成功: {res.status_code}")
     except Exception as e:
         print(f"❌ Page {page_id} 推送失败: {e}")
+
+
+def send_feishu_message(message):
+    """看板推送后同步发飞书；未配置密钥或 dry-run 时跳过，失败不影响主流程。"""
+    if DRY_RUN or not all(os.environ.get(k) for k in ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_RECEIVE_ID")):
+        print("⏩ 未配置飞书环境变量（或 dry-run），跳过飞书推送。")
+        return
+    try:
+        res = subprocess.run(
+            [sys.executable, os.path.join(SCRIPT_DIR, "send_feishu.py")],
+            input=message.encode("utf-8"),
+            capture_output=True,
+            timeout=60,
+        )
+        out = (res.stdout + res.stderr).decode("utf-8").strip()
+        print(("✅ 飞书推送成功: " if res.returncode == 0 else "❌ 飞书推送失败: ") + out)
+    except Exception as e:
+        print(f"❌ 飞书推送失败: {e}")
 
 
 def _text_width(draw, text, font):
@@ -154,6 +175,8 @@ def task_fund():
         print(f"生成 Page {page_id}: {len(subset)} 只基金...")
         img = draw_fund_page(subset, PANEL_TITLE, time_label)
         push_image(img, page_id)
+
+    send_feishu_message(build_message(direct, estimated, failed))
 
 
 # ================= 主程序 =================
