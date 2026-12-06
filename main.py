@@ -37,7 +37,7 @@ PUSH_URL = f"https://cloud.zectrix.com/open/v1/devices/{MAC_ADDRESS}/display/ima
 # ⚙️ 第三部分：底层运行逻辑（如果没有报错，不需要修改以下代码） ⚙️
 # =====================================================================
 
-FONT_PATH = "font.ttf"
+FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "font.ttf")
 try:
     font_title = ImageFont.truetype(FONT_PATH, 24)
     font_item = ImageFont.truetype(FONT_PATH, 18)
@@ -159,7 +159,7 @@ def task_fund():
 # ================= 主程序 =================
 if __name__ == "__main__":
     if not DRY_RUN and (not API_KEY or not MAC_ADDRESS):
-        print("❌ 错误: 请先在 GitHub Secrets 中配置 ZECTRIX_API_KEY 和 ZECTRIX_MAC")
+        print("❌ 错误: 请先在青龙 环境变量 中配置 ZECTRIX_API_KEY 和 ZECTRIX_MAC")
         exit(1)
 
     print("🚀 开始执行基金盘中估值推送任务...")
