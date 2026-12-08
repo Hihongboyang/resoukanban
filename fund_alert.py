@@ -374,7 +374,7 @@ def build_message(
     if failed:
         lines.append("")
         for f in failed:
-            lines.append(f"{f.code} {f.name}: 估算不可用（{f.reason}）")
+            lines.append(f"{f.code} {f.name}: 估算不可用")  # 原因在 stderr 日志的 ✗ 行
 
     if estimated_changes:
         lines.append("")
