@@ -253,13 +253,20 @@ def get_quotes(secids: list[str]) -> dict[str, HoldingQuote]:
                 quote_time=parse_epoch_cn(row["f124"]),
             )
         if quotes:
-            return quotes
+            missing = [s for s in secids if s not in quotes]
+        else:
+            quotes = {}
+            missing = secids
     except FundAlertError:
-        pass
+        quotes = {}
+        missing = secids
 
-    quotes = {}
-    for secid in secids:
-        quote = get_single_quote(secid)
+    # push2 间歇性重置连接：逐只兜底时单只失败只降级该持仓的覆盖率，不放弃其余行情
+    for secid in missing:
+        try:
+            quote = get_single_quote(secid)
+        except FundAlertError:
+            continue
         if quote:
             quotes[secid] = quote
         time.sleep(0.15)
