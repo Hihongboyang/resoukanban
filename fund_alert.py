@@ -89,7 +89,7 @@ def now_cn() -> dt.datetime:
     return dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
 
 
-def http_get(url: str, timeout: int = REQUEST_TIMEOUT) -> str:
+def http_get(url: str, timeout: int = REQUEST_TIMEOUT, referer: str = "https://fund.eastmoney.com/") -> str:
     request = urllib.request.Request(
         url,
         headers={
@@ -98,7 +98,7 @@ def http_get(url: str, timeout: int = REQUEST_TIMEOUT) -> str:
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/126.0 Safari/537.36"
             ),
-            "Referer": "https://fund.eastmoney.com/",
+            "Referer": referer,
         },
     )
     last_error: Exception | None = None
@@ -129,11 +129,6 @@ def http_get(url: str, timeout: int = REQUEST_TIMEOUT) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def parse_cn_time(value: str) -> dt.datetime:
-    parsed = dt.datetime.strptime(value, "%Y-%m-%d %H:%M")
-    return parsed.replace(tzinfo=dt.timezone(dt.timedelta(hours=8)))
-
-
 def parse_epoch_cn(value: int | float | str) -> dt.datetime:
     return dt.datetime.fromtimestamp(int(value), tz=dt.timezone(dt.timedelta(hours=8)))
 
@@ -143,19 +138,26 @@ def signed_pct(value: float) -> str:
 
 
 def get_direct_fund_change(code: str, fallback_name: str) -> DirectFundChange:
-    url = f"https://fundgz.1234567.com.cn/js/{code}.js?rt={int(time.time() * 1000)}"
-    text = http_get(url)
-    match = re.search(r"jsonpgz\((\{.*\})\);?", text, flags=re.S)
-    if not match:
+    # Sina 实时估值接口。原 fundgz.1234567.com.cn 自 2026-07 起永久失效（返回东财 404 HTML）。
+    # Sina 响应为 GBK，必须带 finance.sina.com.cn 的 Referer。
+    # 格式: var hq_str_fu_<code>="名称,HH:MM:SS,估算净值,昨日净值,_,_,估算涨跌幅%,YYYY-MM-DD,...";
+    url = f"https://hq.sinajs.cn/list=fu_{code}"
+    text = http_get(url, referer="https://finance.sina.com.cn")
+    match = re.search(rf'hq_str_fu_{code}="([^"]*)"', text)
+    if not match or not match.group(1).strip():
         raise FundAlertError(f"{code} 实时估值接口返回格式异常")
-    data = json.loads(match.group(1))
-    quote_time = parse_cn_time(data["gztime"])
+    fields = match.group(1).split(",")
+    if len(fields) < 8 or not fields[6]:
+        raise FundAlertError(f"{code} 实时估值接口返回字段不足")
+    quote_time = dt.datetime.strptime(
+        f"{fields[7]} {fields[1]}", "%Y-%m-%d %H:%M:%S"
+    ).replace(tzinfo=dt.timezone(dt.timedelta(hours=8)))
     return DirectFundChange(
         code=code,
-        name=fallback_name or data.get("name") or code,
-        change_pct=float(data["gszzl"]),
-        estimate_value=str(data.get("gsz", "")),
-        nav_date=str(data.get("jzrq", "")),
+        name=fields[0] or fallback_name,
+        change_pct=float(fields[6]),
+        estimate_value=fields[2],
+        nav_date=fields[7],
         quote_time=quote_time,
     )
 
