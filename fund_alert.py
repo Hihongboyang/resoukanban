@@ -315,8 +315,13 @@ def estimate_fund_from_holdings(code: str, name: str) -> EstimatedFundChange:
         if quote:
             pairs.append((holding, quote))
     if not pairs:
-        detail = "; ".join(f"{secid} {err}" for secid, err in quote_errors.items()) or "接口无任何行情返回"
-        raise FundAlertError(f"{code} 未获取到持仓实时行情 -> {detail}")
+        # 枚举明细只在 stderr 日志（get_quotes 逐只记录）；消息里聚合为一句，避免撑爆飞书
+        if quote_errors:
+            reasons = "；".join(dict.fromkeys(quote_errors.values()))[:120]
+            raise FundAlertError(
+                f"未获取到持仓实时行情: {len(quote_errors)}/{len(holdings)} 只持仓行情全部失败（{reasons}）"
+            )
+        raise FundAlertError("未获取到持仓实时行情: 接口无任何行情返回")
     covered_weight = sum(holding.weight_pct for holding, _ in pairs)
     estimate = sum(holding.weight_pct * quote.change_pct for holding, quote in pairs) / 100.0
     normalized = (
