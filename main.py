@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import time
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
@@ -66,7 +67,10 @@ def push_image(img, page_id):
     data = {"dither": "true", "pageId": str(page_id)}
     try:
         res = requests.post(PUSH_URL, headers=api_headers, files=files, data=data)
-        print(f"✅ Page {page_id} 推送成功: {res.status_code}")
+        if res.status_code == 200:
+            print(f"✅ Page {page_id} 推送成功: {res.status_code}")
+        else:
+            print(f"❌ Page {page_id} 推送失败: HTTP {res.status_code} {res.text[:200]}")
     except Exception as e:
         print(f"❌ Page {page_id} 推送失败: {e}")
 
@@ -186,5 +190,6 @@ if __name__ == "__main__":
         exit(1)
 
     print("🚀 开始执行基金盘中估值推送任务...")
+    started = time.monotonic()
     task_fund()
-    print("🎉 任务执行完毕！")
+    print(f"🎉 任务执行完毕！耗时 {time.monotonic() - started:.1f}s")

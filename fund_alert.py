@@ -89,6 +89,16 @@ def now_cn() -> dt.datetime:
     return dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
 
 
+def _log(msg: str) -> None:
+    """诊断日志走 stderr：stdout 是管道协议的干净消息通道（send_feishu.py 只读 stdout）。"""
+    print(f"[{now_cn().strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def _short_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.netloc}{parts.path}"
+
+
 def http_get(url: str, timeout: int = REQUEST_TIMEOUT, referer: str = "https://fund.eastmoney.com/") -> str:
     request = urllib.request.Request(
         url,
@@ -113,6 +123,7 @@ def http_get(url: str, timeout: int = REQUEST_TIMEOUT, referer: str = "https://f
         except Exception as exc:
             last_error = exc
             if attempt < 2:
+                _log(f"请求失败(第{attempt + 1}次)，重试: {_short_url(url)} -> {exc}")
                 time.sleep(1.5 * (attempt + 1))
     else:
         raise FundAlertError(f"请求失败: {url} -> {last_error}")
@@ -177,6 +188,8 @@ def parse_holdings(content: str) -> tuple[str, list[Holding]]:
     holdings_date = date_match.group(1).strip() if date_match else "未知"
     rows = re.findall(r"<tr>(.*?)</tr>", content, flags=re.S)
     holdings: list[Holding] = []
+    seen: set[str] = set()
+    dropped = 0
     for row in rows:
         secid_match = re.search(r"quote\.eastmoney\.com/unify/r/([0-9]+\.[0-9A-Za-z]+)", row)
         if not secid_match:
@@ -186,6 +199,11 @@ def parse_holdings(content: str) -> tuple[str, list[Holding]]:
         if not name_match or not weight_match:
             continue
         secid = secid_match.group(1)
+        if secid in seen:
+            # F10 会返回多个报告期的行（倒序排列），同一只股票只在最新报告期计一次
+            dropped += 1
+            continue
+        seen.add(secid)
         code = secid.split(".", 1)[1]
         holdings.append(
             Holding(
@@ -197,6 +215,8 @@ def parse_holdings(content: str) -> tuple[str, list[Holding]]:
         )
     if not holdings:
         raise FundAlertError("未解析到可用于估算的持仓")
+    if dropped:
+        _log(f"持仓解析: 丢弃 {dropped} 行历史报告期重复项，按最新报告期({holdings_date})估算")
     return holdings_date, holdings
 
 
@@ -227,9 +247,13 @@ def get_single_quote(secid: str) -> HoldingQuote | None:
     )
 
 
-def get_quotes(secids: list[str]) -> dict[str, HoldingQuote]:
+def get_quotes(
+    secids: list[str], names: dict[str, str] | None = None
+) -> tuple[dict[str, HoldingQuote], dict[str, str]]:
     if not secids:
-        return {}
+        return {}, {}
+    names = names or {}
+    errors: dict[str, str] = {}
     fields = "f12,f14,f3,f124"
     url = (
         "https://push2.eastmoney.com/api/qt/ulist.np/get?"
@@ -237,7 +261,7 @@ def get_quotes(secids: list[str]) -> dict[str, HoldingQuote]:
     )
     try:
         data = json.loads(http_get(url))
-        rows = data.get("data", {}).get("diff", [])
+        rows = (data.get("data") or {}).get("diff") or []
         quotes: dict[str, HoldingQuote] = {}
         by_code = {secid.split(".", 1)[1]: secid for secid in secids}
         for row in rows:
@@ -254,10 +278,13 @@ def get_quotes(secids: list[str]) -> dict[str, HoldingQuote]:
             )
         if quotes:
             missing = [s for s in secids if s not in quotes]
+            if missing:
+                _log(f"批量行情缺失 {len(missing)} 只，逐只补查: {' '.join(names.get(s, s) for s in missing)}")
         else:
             quotes = {}
             missing = secids
-    except FundAlertError:
+    except Exception as exc:
+        _log(f"行情批量接口失败，逐只兜底 {len(secids)} 只: {exc}")
         quotes = {}
         missing = secids
 
@@ -265,24 +292,31 @@ def get_quotes(secids: list[str]) -> dict[str, HoldingQuote]:
     for secid in missing:
         try:
             quote = get_single_quote(secid)
-        except FundAlertError:
+        except Exception as exc:
+            # stderr 日志保留完整 URL（见上方 _log 行）；errors 里只留原因短句，避免撑爆飞书消息
+            errors[secid] = str(exc).rsplit(" -> ", 1)[-1]
+            _log(f"持仓行情获取失败 {secid} {names.get(secid, '')}: {exc}")
             continue
         if quote:
             quotes[secid] = quote
         time.sleep(0.15)
-    return quotes
+    return quotes, errors
 
 
 def estimate_fund_from_holdings(code: str, name: str) -> EstimatedFundChange:
     holdings_date, holdings = get_fund_holdings(code)
-    quotes = get_quotes([holding.secid for holding in holdings])
+    quotes, quote_errors = get_quotes(
+        [holding.secid for holding in holdings],
+        names={holding.secid: holding.name for holding in holdings},
+    )
     pairs: list[tuple[Holding, HoldingQuote]] = []
     for holding in holdings:
         quote = quotes.get(holding.secid)
         if quote:
             pairs.append((holding, quote))
     if not pairs:
-        raise FundAlertError(f"{code} 未获取到持仓实时行情")
+        detail = "; ".join(f"{secid} {err}" for secid, err in quote_errors.items()) or "接口无任何行情返回"
+        raise FundAlertError(f"{code} 未获取到持仓实时行情 -> {detail}")
     covered_weight = sum(holding.weight_pct for holding, _ in pairs)
     estimate = sum(holding.weight_pct * quote.change_pct for holding, quote in pairs) / 100.0
     normalized = (
@@ -388,43 +422,39 @@ def collect(
     estimated_changes: list[EstimatedFundChange] = []
     failed: list[FailedFund] = []
 
+    started = time.monotonic()
     for code, name in direct_funds:
         try:
-            direct_changes.append(get_direct_fund_change(code, name))
+            change = get_direct_fund_change(code, name)
+            direct_changes.append(change)
+            _log(f"✓ {code} {change.name} 直接估值 {signed_pct(change.change_pct)} (行情 {change.quote_time:%H:%M})")
         except Exception as exc:
             failed.append(FailedFund(code, name, str(exc)))
+            _log(f"✗ {code} {name} 直接估值失败: {exc}")
 
     for code, name in estimated_funds:
         try:
-            estimated_changes.append(estimate_fund_from_holdings(code, name))
+            est = estimate_fund_from_holdings(code, name)
+            estimated_changes.append(est)
+            _log(
+                f"✓ {code} {est.name} 持仓估算 {signed_pct(est.estimate_pct)} "
+                f"(覆盖 {est.covered_weight_pct:.1f}%, 持仓 {est.holdings_date}, 行情 {est.quote_time:%H:%M})"
+            )
         except Exception as exc:
             failed.append(FailedFund(code, name, str(exc)))
+            _log(f"✗ {code} {name} 持仓估算失败: {exc}")
 
     all_changes: list[DirectFundChange | EstimatedFundChange] = [*direct_changes, *estimated_changes]
+    _log(
+        f"采集完成: 成功 {len(all_changes)}/{len(direct_funds) + len(estimated_funds)}, "
+        f"失败 {len(failed)}, 耗时 {time.monotonic() - started:.1f}s"
+    )
     is_trading = bool(all_changes) and is_trading_day_for_payload(all_changes)
     return direct_changes, estimated_changes, failed, is_trading
 
 
 def run(direct_funds: list[tuple[str, str]], estimated_funds: list[tuple[str, str]]) -> int:
-    direct_changes: list[DirectFundChange] = []
-    estimated_changes: list[EstimatedFundChange] = []
-    failed: list[FailedFund] = []
-
-    # Direct funds (fundgz) - resilient: one failing doesn't abort the rest.
-    for code, name in direct_funds:
-        try:
-            direct_changes.append(get_direct_fund_change(code, name))
-        except Exception as exc:
-            failed.append(FailedFund(code, name, str(exc)))
-
-    # Estimated funds (fundf10 + push2 quotes) - resilient: push2 being down
-    # for one fund must not kill the whole alert.
-    for code, name in estimated_funds:
-        try:
-            estimated_changes.append(estimate_fund_from_holdings(code, name))
-        except Exception as exc:
-            failed.append(FailedFund(code, name, str(exc)))
-
+    direct_changes, estimated_changes, failed, _ = collect(direct_funds, estimated_funds)
     all_changes: list[DirectFundChange | EstimatedFundChange] = [*direct_changes, *estimated_changes]
 
     # Nothing succeeded at all -> genuine failure, do not send.
